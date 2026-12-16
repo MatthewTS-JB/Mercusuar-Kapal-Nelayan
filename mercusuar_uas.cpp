@@ -1,9 +1,9 @@
 // KELOMPOK 1_PROJECT UAS KOMPUTER GRAFIK MERCUSUAR & KAPAL NELAYAN
 
-
+// 1. LIBRARY
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
-#include <glm/glm.hpp>
+#include <glm/glm.hpp>  //kalkulator khusus (geser, putar, zoom, kamera)
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <iostream>
@@ -13,9 +13,12 @@
 #include <sstream>
 #include <cmath>
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
+#include "stb_image.h"  //membaca file gambar
 
+//2. VARIABEL GLOBAL (nilai awal)
 const unsigned int SCR_WIDTH  = 1024;
 const unsigned int SCR_HEIGHT = 720;
 unsigned int curWidth  = SCR_WIDTH;
@@ -35,6 +38,21 @@ float lastY        = static_cast<float>(SCR_HEIGHT) / 2.0f;
 float fov          = 45.0f;
 bool  isOrtho      = false;
 
+// PENCAHAYAAN PHONG MERCUSUAR
+bool      lampOn      = true;
+bool      spotlightOn = true;
+glm::vec3 lightPos    = glm::vec3(-1.5f, 3.12f, -1.5f);
+glm::vec3 lightColor  = glm::vec3(1.0f, 0.94f, 0.78f);
+float     beaconAngle = 0.0f;
+
+// ANIMASI BERBASIS DELTATIME
+float deltaTime      = 0.0f;
+float lastFrame      = 0.0f;
+bool  vsyncEnabled   = true;
+bool  simulateLag    = false;
+float waveTimer      = 0.0f;
+float shipOrbitAngle = 25.0f;
+
 // HELPER MENCARI PATH ASSET
 bool fileExists(const std::string& path) {
     std::ifstream f(path);
@@ -42,7 +60,7 @@ bool fileExists(const std::string& path) {
 }
 
 std::string resolveAsset(const std::string& relPath) {
-    const std::string prefixes[] = {
+      const std::string prefixes[] = {
         "",
         "textures/",
         "../",
@@ -56,12 +74,14 @@ std::string resolveAsset(const std::string& relPath) {
 }
 
 // CETAKAN OBJEK 3D & READER .obj
+// paket data untuk 1 titik
 struct Vertex {
     glm::vec3 Position;
     glm::vec2 TexCoords;
     glm::vec3 Normal;
 };
 
+// wadah yang menitipkan data titik dan segitiga ke GPU
 class Mesh {
 public:
     std::vector<Vertex> vertices;
@@ -129,6 +149,7 @@ void parseFaceToken(const std::string& token, int& vIdx, int& vtIdx, int& vnIdx)
     if (!vnidStr.empty()) vnIdx = std::stoi(vnidStr);
 }
 
+//Membaca isi teks file file .obj
 bool loadObj(const char* path, std::vector<Vertex>& out_vert, std::vector<unsigned int>& out_ind, bool normalizeToUnit = true) {
     std::cout << "Loading Obj File : " << path << "... ";
     std::vector<glm::vec3> tmp_positions;
@@ -230,13 +251,17 @@ bool loadObj(const char* path, std::vector<Vertex>& out_vert, std::vector<unsign
     return true;
 }
 
-// SHADER DENGAN TEXTURE MAPPING (Belum pakai Phong Lighting)
+// PEWARNAAN & PENCAHAYAAN di GPU
+
+// menempatkan setiap titik objek ke posisi layar 3D dan mengirim arah permukaan    
 const char* vertexShaderSource = R"(
     #version 330 core
     layout (location = 0) in vec3 aPos;
     layout (location = 1) in vec2 aTexCoord;
     layout (location = 2) in vec3 aNormal;
 
+    out vec3 FragPos;
+    out vec3 Normal;
     out vec2 TexCoord;
 
     uniform mat4 model;
@@ -244,27 +269,100 @@ const char* vertexShaderSource = R"(
     uniform mat4 projection;
 
     void main() {
+        FragPos = vec3(model * vec4(aPos, 1.0));
+        Normal = mat3(transpose(inverse(model))) * aNormal;
         TexCoord = aTexCoord;
         gl_Position = projection * view * model * vec4(aPos, 1.0);
     }
 )";
 
+// menentukan warna akhir setiap piksel
 const char* fragmentShaderSource = R"(
     #version 330 core
     out vec4 FragColor;
 
+    in vec3 FragPos;
+    in vec3 Normal;
     in vec2 TexCoord;
 
     uniform sampler2D texture1;
     uniform bool useTexture;
     uniform vec3 objectColor;
 
+    uniform vec3 lightPos;
+    uniform vec3 spotDir;
+    uniform vec3 viewPos;
+    uniform vec3 lightColor;
+    uniform bool lightOn;
+    uniform bool useSpotlight;
+    uniform float specularStrength;
+
     void main() {
         vec3 baseColor = useTexture ? vec3(texture(texture1, TexCoord)) : objectColor;
-        FragColor = vec4(baseColor, 1.0);
+
+        // 1. Ambient
+        float ambientStrength = lightOn ? 0.22 : 0.15;
+        vec3 ambient = ambientStrength * vec3(0.75, 0.82, 0.95);
+
+        vec3 diffuse  = vec3(0.0);
+        vec3 specular = vec3(0.0);
+
+        if (lightOn) {
+            // 2. Diffuse
+            vec3 norm = normalize(Normal);
+            vec3 lightDir = normalize(lightPos - FragPos);
+            float diff = max(dot(norm, lightDir), 0.0);
+            diffuse = diff * lightColor;
+
+            // 3. Specular
+            vec3 viewDir = normalize(viewPos - FragPos);
+            vec3 reflectDir = reflect(-lightDir, norm);
+            float spec = pow(max(dot(viewDir, reflectDir), 0.0), 32);
+            specular = specularStrength * spec * lightColor;
+
+            // Efek Sorot Lampu Mercusuar Berputar
+            if (useSpotlight) {
+                float theta       = dot(lightDir, normalize(-spotDir));
+                float cutOff      = cos(radians(22.0));
+                float outerCutOff = cos(radians(36.0));
+                float epsilon     = cutOff - outerCutOff;
+                float beam        = clamp((theta - outerCutOff) / epsilon, 0.0, 1.0);
+                float intensity   = 0.20 + 1.35 * beam;
+                diffuse  *= intensity;
+                specular *= intensity;
+            }
+        }
+
+        vec3 result = (ambient + diffuse + specular) * baseColor;
+        FragColor = vec4(result, 1.0);
     }
 )";
 
+const char* lightVertexShaderSource = R"(
+    #version 330 core
+    layout (location = 0) in vec3 aPos;
+
+    uniform mat4 model;
+    uniform mat4 view;
+    uniform mat4 projection;
+
+    void main() {
+        gl_Position = projection * view * model * vec4(aPos, 1.0);
+    }
+)";
+
+const char* lightFragmentShaderSource = R"(
+    #version 330 core
+    out vec4 FragColor;
+    uniform vec3 bulbColor;
+
+    void main() {
+        FragColor = vec4(bulbColor, 1.0);
+    }
+)";
+
+//HELPER GAMBAR
+// cek error
 void checkCompile(unsigned int obj, bool isProgram, const char* name) {
     int ok = 0;
     char log[1024];
@@ -277,6 +375,7 @@ void checkCompile(unsigned int obj, bool isProgram, const char* name) {
     }
 }
 
+// memasukkan file gambar ke GPU
 unsigned int loadTexture(const char* path, GLint wrapMode, GLint minFilter, GLint magFilter) {
     unsigned int texture;
     glGenTextures(1, &texture);
@@ -360,6 +459,7 @@ Mesh createCubeMesh(float uvRepeat = 1.0f) {
     return Mesh(verts, inds);
 }
 
+// papan datar
 Mesh createQuadMesh(float uvRepeatX = 1.0f, float uvRepeatY = 1.0f) {
     std::vector<Vertex> verts = {
         { {-0.5f, -0.5f, 0.0f}, {0.0f,      0.0f},      {0.0f, 0.0f, 1.0f} },
@@ -371,11 +471,41 @@ Mesh createQuadMesh(float uvRepeatX = 1.0f, float uvRepeatY = 1.0f) {
     return Mesh(verts, inds);
 }
 
+// bola
+Mesh createSphereMesh(float radius = 0.5f, int stacks = 18, int slices = 24) {
+    std::vector<Vertex> verts;
+    std::vector<unsigned int> inds;
+    const float PI = 3.14159265359f;
+
+    for (int i = 0; i <= stacks; ++i) {
+        float phi = PI * (-0.5f + static_cast<float>(i) / stacks);
+        for (int j = 0; j <= slices; ++j) {
+            float theta = 2.0f * PI * static_cast<float>(j) / slices;
+            glm::vec3 n(cos(phi) * cos(theta), sin(phi), cos(phi) * sin(theta));
+            Vertex v;
+            v.Position  = n * radius;
+            v.Normal    = n;
+            v.TexCoords = glm::vec2(static_cast<float>(j) / slices, static_cast<float>(i) / stacks);
+            verts.push_back(v);
+        }
+    }
+    for (int i = 0; i < stacks; ++i) {
+        for (int j = 0; j < slices; ++j) {
+            int a = i * (slices + 1) + j;
+            int b = a + slices + 1;
+            inds.push_back(a); inds.push_back(b); inds.push_back(a + 1);
+            inds.push_back(a + 1); inds.push_back(b); inds.push_back(b + 1);
+        }
+    }
+    return Mesh(verts, inds);
+}
+// cara cepat menggambar 1 objek
 void drawObject(unsigned int shaderProgram, const Mesh& mesh, const glm::mat4& model,
-                bool useTex, unsigned int texID, const glm::vec3& color) {
+                bool useTex, unsigned int texID, const glm::vec3& color, float specStrength = 0.4f) {
     glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "model"), 1, GL_FALSE, glm::value_ptr(model));
     glUniform1i(glGetUniformLocation(shaderProgram, "useTexture"), useTex ? 1 : 0);
     glUniform3fv(glGetUniformLocation(shaderProgram, "objectColor"), 1, glm::value_ptr(color));
+    glUniform1f(glGetUniformLocation(shaderProgram, "specularStrength"), specStrength);
 
     if (useTex) {
         glActiveTexture(GL_TEXTURE0);
@@ -384,6 +514,8 @@ void drawObject(unsigned int shaderProgram, const Mesh& mesh, const glm::mat4& m
     mesh.Draw();
 }
 
+// INPUT MOUSE & KEYBOARD READER
+// 
 void updateCameraFront() {
     glm::vec3 front;
     front.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
@@ -391,13 +523,13 @@ void updateCameraFront() {
     front.z = sin(glm::radians(yaw)) * cos(glm::radians(pitch));
     cameraFront = glm::normalize(front);
 }
-
+// menyesuaikan ukuran window ketika diubah
 void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
     curWidth  = (width > 0) ? width : 1;
     curHeight = (height > 0) ? height : 1;
     glViewport(0, 0, curWidth, curHeight);
 }
-
+// memutar pandangan dengan mouse & zoom dengan scroll
 void mouse_callback(GLFWwindow* window, double xPosIn, double yPosIn) {
     if (!cursorLocked) return;
 
@@ -439,6 +571,19 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     } else if (key == GLFW_KEY_P) {
         isOrtho = !isOrtho;
         std::cout << "[Proyeksi] " << (isOrtho ? "Orthographic (Blueprint)" : "Perspective (Normal)") << "\n";
+    } else if (key == GLFW_KEY_L) {
+        lampOn = !lampOn;
+        std::cout << "[Lighting] Lampu Mercusuar: " << (lampOn ? "NYALA" : "MATI (Ambient saja)") << "\n";
+    } else if (key == GLFW_KEY_B) {
+        spotlightOn = !spotlightOn;
+        std::cout << "[Lighting] Mode: " << (spotlightOn ? "Spotlight Berputar" : "Point Light 360 Derajat") << "\n";
+    } else if (key == GLFW_KEY_V) {
+        vsyncEnabled = !vsyncEnabled;
+        glfwSwapInterval(vsyncEnabled ? 1 : 0);
+        std::cout << "[V-SYNC] " << (vsyncEnabled ? "On" : "Off") << "\n";
+    } else if (key == GLFW_KEY_F) {
+        simulateLag = !simulateLag;
+        std::cout << "[Simulasi GPU Lambat] " << (simulateLag ? "Aktif (50ms)" : "Mati") << "\n";
     } else if (key == GLFW_KEY_T) {
         cursorLocked = !cursorLocked;
         firstMouse = true;
@@ -449,12 +594,13 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         pitch     = -16.0f;
         fov       = 45.0f;
         updateCameraFront();
+        lightPos  = glm::vec3(-1.5f, 3.12f, -1.5f);
     }
 }
 
+// input keyboard
 void processInput(GLFWwindow* window) {
-    const float fixedStep = 0.016f;
-    float cameraSpeed = 4.2f * fixedStep;
+    float cameraSpeed = 4.2f * deltaTime;
     glm::vec3 cameraRight = glm::normalize(glm::cross(cameraFront, cameraUp));
 
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) cameraPos += cameraSpeed * cameraFront;
@@ -462,16 +608,24 @@ void processInput(GLFWwindow* window) {
     if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) cameraPos -= cameraSpeed * cameraRight;
     if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) cameraPos += cameraSpeed * cameraRight;
 
-    if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS)  fov = std::min(75.0f, fov + 30.0f * fixedStep);
-    if (glfwGetKey(window, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS) fov = std::max(15.0f, fov - 30.0f * fixedStep);
+    if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS)  fov = std::min(75.0f, fov + 30.0f * deltaTime);
+    if (glfwGetKey(window, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS) fov = std::max(15.0f, fov - 30.0f * deltaTime);
+
+    float lightMove = 2.5f * deltaTime;
+    if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS)  lightPos.x -= lightMove;
+    if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) lightPos.x += lightMove;
+    if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS)    lightPos.z -= lightMove;
+    if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS)  lightPos.z += lightMove;
 }
 
+
+// FUNGSI UTAMA
 int main() {
     if (!glfwInit()) return -1;
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-
+    // window
     GLFWwindow* window = glfwCreateWindow(SCR_WIDTH, SCR_HEIGHT, "Kelompok 1 - Mercusuar & Kapal Nelayan", NULL, NULL);
     if (!window) {
         glfwTerminate();
@@ -488,8 +642,9 @@ int main() {
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) return -1;
 
     updateCameraFront();
-    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_DEPTH_TEST); //objek depan menutupi objek belakang
 
+    // Object shaders
     unsigned int objVertexShader = glCreateShader(GL_VERTEX_SHADER);
     glShaderSource(objVertexShader, 1, &vertexShaderSource, NULL);
     glCompileShader(objVertexShader);
@@ -506,17 +661,39 @@ int main() {
     glLinkProgram(objShaderProgram);
     checkCompile(objShaderProgram, true, "objProgram");
 
+    // Light shaders
+    unsigned int lightVertexShader = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(lightVertexShader, 1, &lightVertexShaderSource, NULL);
+    glCompileShader(lightVertexShader);
+    checkCompile(lightVertexShader, false, "lightVertex");
+
+    unsigned int lightFragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(lightFragmentShader, 1, &lightFragmentShaderSource, NULL);
+    glCompileShader(lightFragmentShader);
+    checkCompile(lightFragmentShader, false, "lightFragment");
+
+    unsigned int lightShaderProgram = glCreateProgram();
+    glAttachShader(lightShaderProgram, lightVertexShader);
+    glAttachShader(lightShaderProgram, lightFragmentShader);
+    glLinkProgram(lightShaderProgram);
+    checkCompile(lightShaderProgram, true, "lightProgram");
+
     glDeleteShader(objVertexShader);
     glDeleteShader(objFragmentShader);
+    glDeleteShader(lightVertexShader);
+    glDeleteShader(lightFragmentShader);
 
     glUseProgram(objShaderProgram);
     glUniform1i(glGetUniformLocation(objShaderProgram, "texture1"), 0);
 
-    Mesh unitCube  = createCubeMesh(1.0f);
-    Mesh woodCube  = createCubeMesh(2.0f);
-    Mesh oceanQuad = createQuadMesh(14.0f, 14.0f);
+    // Geometri dasar
+    Mesh unitCube   = createCubeMesh(1.0f);
+    Mesh woodCube   = createCubeMesh(2.0f);
+    Mesh oceanQuad  = createQuadMesh(14.0f, 14.0f);
+    Mesh sphereMesh = createSphereMesh(0.5f, 18, 24);
 
     // ======= LOAD OBJ =======
+    // Path: C:\Users\delae\MercusuarKapalNelayan\Mercusuar-Kapal-Nelayan\obj
     std::vector<Vertex> verts;
     std::vector<unsigned int> inds;
 
@@ -527,15 +704,48 @@ int main() {
     bool hasBoat = loadObj(resolveAsset("obj/kapal_nelayan.obj").c_str(), verts, inds);
     if (hasBoat) boatMesh = Mesh(verts, inds);
 
+
     // ======= LOAD TEKSTURES =======
+    // Path: C:\Users\delae\MercusuarKapalNelayan\Mercusuar-Kapal-Nelayan\textures
     unsigned int texOcean      = loadTexture(resolveAsset("textures/air_laut.png").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     unsigned int texPlank      = loadTexture(resolveAsset("texture_kayu.jpg").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     unsigned int texBoatWood   = loadTexture(resolveAsset("natural-wood.jpg").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     unsigned int texLighthouse = loadTexture(resolveAsset("textures/mercusuar_dinding.png").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     unsigned int texIdentity   = loadTexture(resolveAsset("identitas_kelompok.png").c_str(), GL_CLAMP_TO_EDGE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
 
+    std::cout << "\n===== PETA KONTROL =====\n";
+    std::cout << "  [W/A/S/D]    Navigasi Kamera\n";
+    std::cout << "  [Mouse]      Orientasi Kamera (Pitch/Yaw Clamped)\n";
+    std::cout << "  [Scroll / []] Zoom (FOV)\n";
+    std::cout << "  [P]          Toggle Perspective / Orthographic\n";
+    std::cout << "  [L]          Toggle Lampu Mercusuar (Nyala/Mati)\n";
+    std::cout << "  [B]          Toggle Spotlight Berputar / Point Light\n";
+    std::cout << "  [Panah]      Geser Posisi Lampu\n";
+    std::cout << "  [V]          Toggle V-Sync\n";
+    std::cout << "  [F]          Simulasi GPU Lambat (Uji Clamping)\n";
+    std::cout << "  [T]          Lepas/Kunci Kursor Mouse\n";
+    std::cout << "  [R]          Reset Kamera & Lampu\n";
+    std::cout << "  [ESC]        Keluar\n\n";
+
     while (!glfwWindowShouldClose(window)) {
+        float currFrame = static_cast<float>(glfwGetTime());
+        deltaTime = currFrame - lastFrame;
+        lastFrame = currFrame;
+        if (deltaTime > 0.1f) deltaTime = 0.1f;
+
+        if (simulateLag) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
         processInput(window);
+
+        beaconAngle += 75.0f * deltaTime;
+        if (beaconAngle >= 360.0f) beaconAngle -= 360.0f;
+
+        waveTimer      += 2.8f * deltaTime;
+        shipOrbitAngle += 14.0f * deltaTime;
+        if (shipOrbitAngle >= 360.0f) shipOrbitAngle -= 360.0f;
+
+        float radBeacon = glm::radians(beaconAngle);
+        glm::vec3 spotDir = glm::normalize(glm::vec3(cos(radBeacon), -0.26f, sin(radBeacon)));
 
         glClearColor(0.03f, 0.05f, 0.11f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -553,46 +763,79 @@ int main() {
         glUseProgram(objShaderProgram);
         glUniformMatrix4fv(glGetUniformLocation(objShaderProgram, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
         glUniformMatrix4fv(glGetUniformLocation(objShaderProgram, "view"), 1, GL_FALSE, glm::value_ptr(view));
+        glUniform3fv(glGetUniformLocation(objShaderProgram, "lightPos"), 1, glm::value_ptr(lightPos));
+        glUniform3fv(glGetUniformLocation(objShaderProgram, "spotDir"), 1, glm::value_ptr(spotDir));
+        glUniform3fv(glGetUniformLocation(objShaderProgram, "viewPos"), 1, glm::value_ptr(cameraPos));
+        glUniform3fv(glGetUniformLocation(objShaderProgram, "lightColor"), 1, glm::value_ptr(lightColor));
+        glUniform1i(glGetUniformLocation(objShaderProgram, "lightOn"), lampOn ? 1 : 0);
+        glUniform1i(glGetUniformLocation(objShaderProgram, "useSpotlight"), spotlightOn ? 1 : 0);
 
+
+        // 3D Coordinate Systems
         glm::mat4 model;
 
         // AIR LAUT (Tiling GL_REPEAT UV 0..14)
         model = glm::mat4(1.0f);
         model = glm::rotate(model, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
         model = glm::scale(model, glm::vec3(20.0f, 20.0f, 1.0f));
-        drawObject(objShaderProgram, oceanQuad, model, true, texOcean, glm::vec3(1.0f));
+        drawObject(objShaderProgram, oceanQuad, model, true, texOcean, glm::vec3(1.0f), 0.75f);
 
         // PULAU MERCUSUAR
         model = glm::mat4(1.0f);
         model = glm::translate(model, glm::vec3(-1.5f, 0.10f, -1.5f));
         model = glm::scale(model, glm::vec3(3.2f, 0.25f, 3.0f));
-        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.45f, 0.42f, 0.34f));
+        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.45f, 0.42f, 0.34f), 0.1f);
 
         model = glm::mat4(1.0f);
         model = glm::translate(model, glm::vec3(-1.5f, 0.28f, -1.5f));
         model = glm::scale(model, glm::vec3(2.2f, 0.18f, 2.2f));
-        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.32f, 0.46f, 0.28f));
+        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.32f, 0.46f, 0.28f), 0.1f);
 
         if (hasLighthouse) {
             model = glm::mat4(1.0f);
             model = glm::translate(model, glm::vec3(-1.5f, 0.37f, -1.5f));
             model = glm::scale(model, glm::vec3(3.4f));
-            drawObject(objShaderProgram, lighthouseMesh, model, true, texLighthouse, glm::vec3(1.0f));
+            drawObject(objShaderProgram, lighthouseMesh, model, true, texLighthouse, glm::vec3(1.0f), 0.45f);
         }
 
-        // KAPAL NELAYAN (Posisi statis sebelum animasi deltaTime)
+        // KAPAL NELAYAN TEROMBANG-AMBING SIN(TIME)
         if (hasBoat) {
-            float initAngle = 25.0f;
-            float orbitRad  = glm::radians(initAngle);
-            float orbitR    = 3.4f;
-            float boatX     = -0.5f + orbitR * cos(orbitRad);
-            float boatZ     = -0.2f + orbitR * sin(orbitRad);
+            float orbitRad   = glm::radians(shipOrbitAngle);
+            float orbitR     = 3.4f;
+            float boatX      = -0.5f + orbitR * cos(orbitRad);
+            float boatZ      = -0.2f + orbitR * sin(orbitRad);
+            float waveBobY   = 0.09f * std::sin(waveTimer);
+            float waveRollZ  = 6.5f  * std::sin(waveTimer * 1.15f);
+            float wavePitchX = 4.0f  * std::cos(waveTimer * 0.85f);
 
             model = glm::mat4(1.0f);
-            model = glm::translate(model, glm::vec3(boatX, -0.04f, boatZ));
-            model = glm::rotate(model, glm::radians(-initAngle), glm::vec3(0.0f, 1.0f, 0.0f));
+            model = glm::translate(model, glm::vec3(boatX, -0.04f + waveBobY, boatZ));
+            model = glm::rotate(model, glm::radians(-shipOrbitAngle), glm::vec3(0.0f, 1.0f, 0.0f));
+            model = glm::rotate(model, glm::radians(wavePitchX), glm::vec3(1.0f, 0.0f, 0.0f));
+            model = glm::rotate(model, glm::radians(waveRollZ),  glm::vec3(0.0f, 0.0f, 1.0f));
             model = glm::scale(model, glm::vec3(1.75f));
-            drawObject(objShaderProgram, boatMesh, model, true, texBoatWood, glm::vec3(1.0f));
+            drawObject(objShaderProgram, boatMesh, model, true, texBoatWood, glm::vec3(1.0f), 0.45f);
+        }
+
+        // BOHLAM & LAMPU SOROT MERCUSUAR
+        glUseProgram(lightShaderProgram);
+        glUniformMatrix4fv(glGetUniformLocation(lightShaderProgram, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
+        glUniformMatrix4fv(glGetUniformLocation(lightShaderProgram, "view"), 1, GL_FALSE, glm::value_ptr(view));
+        glm::vec3 bulbColor = lampOn ? lightColor : glm::vec3(0.25f, 0.25f, 0.28f);
+        glUniform3fv(glGetUniformLocation(lightShaderProgram, "bulbColor"), 1, glm::value_ptr(bulbColor));
+
+        model = glm::mat4(1.0f);
+        model = glm::translate(model, lightPos);
+        model = glm::scale(model, glm::vec3(0.30f));
+        glUniformMatrix4fv(glGetUniformLocation(lightShaderProgram, "model"), 1, GL_FALSE, glm::value_ptr(model));
+        sphereMesh.Draw();
+
+        if (lampOn && spotlightOn) {
+            model = glm::mat4(1.0f);
+            model = glm::translate(model, lightPos + glm::vec3(cos(radBeacon), 0.0f, sin(radBeacon)) * 0.22f);
+            model = glm::scale(model, glm::vec3(0.18f));
+            glUniformMatrix4fv(glGetUniformLocation(lightShaderProgram, "model"), 1, GL_FALSE, glm::value_ptr(model));
+            sphereMesh.Draw();
         }
 
         glfwSwapBuffers(window);
@@ -602,6 +845,7 @@ int main() {
     unitCube.cleanup();
     woodCube.cleanup();
     oceanQuad.cleanup();
+    sphereMesh.cleanup();
     lighthouseMesh.cleanup();
     boatMesh.cleanup();
     signMesh.cleanup();
@@ -613,6 +857,7 @@ int main() {
     glDeleteTextures(1, &texIdentity);
 
     glDeleteProgram(objShaderProgram);
+    glDeleteProgram(lightShaderProgram);
 
     glfwTerminate();
     return 0;
