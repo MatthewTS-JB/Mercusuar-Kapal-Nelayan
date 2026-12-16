@@ -9,10 +9,13 @@
 #include <iostream>
 #include <vector>
 #include <string>
+#include <fstream>
+#include <sstream>
 #include <cmath>
 #include <algorithm>
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
-// VARIABEL GLOBAL
 const unsigned int SCR_WIDTH  = 1024;
 const unsigned int SCR_HEIGHT = 720;
 unsigned int curWidth  = SCR_WIDTH;
@@ -32,11 +35,27 @@ float lastY        = static_cast<float>(SCR_HEIGHT) / 2.0f;
 float fov          = 45.0f;
 bool  isOrtho      = false;
 
-// TIMING DASAR KAMERA
-float deltaTime = 0.0f;
-float lastFrame = 0.0f;
+// HELPER MENCARI PATH ASSET
+bool fileExists(const std::string& path) {
+    std::ifstream f(path);
+    return f.good();
+}
 
-// CETAKAN OBJEK 3D
+std::string resolveAsset(const std::string& relPath) {
+    const std::string prefixes[] = {
+        "",
+        "textures/",
+        "../",
+        "../textures/"
+    };
+    for (const auto& p : prefixes) {
+        std::string candidate = p + relPath;
+        if (fileExists(candidate)) return candidate;
+    }
+    return relPath;
+}
+
+// CETAKAN OBJEK 3D & READER .obj
 struct Vertex {
     glm::vec3 Position;
     glm::vec2 TexCoords;
@@ -97,14 +116,127 @@ private:
     }
 };
 
-// SHADER DASAR
+void parseFaceToken(const std::string& token, int& vIdx, int& vtIdx, int& vnIdx) {
+    vIdx = vtIdx = vnIdx = 0;
+    std::istringstream viss(token);
+    std::string vidStr, vtidStr, vnidStr;
+    std::getline(viss, vidStr, '/');
+    if (std::getline(viss, vtidStr, '/')) {
+        std::getline(viss, vnidStr, '/');
+    }
+    if (!vidStr.empty())  vIdx  = std::stoi(vidStr);
+    if (!vtidStr.empty()) vtIdx = std::stoi(vtidStr);
+    if (!vnidStr.empty()) vnIdx = std::stoi(vnidStr);
+}
+
+bool loadObj(const char* path, std::vector<Vertex>& out_vert, std::vector<unsigned int>& out_ind, bool normalizeToUnit = true) {
+    std::cout << "Loading Obj File : " << path << "... ";
+    std::vector<glm::vec3> tmp_positions;
+    std::vector<glm::vec2> tmp_texcoords;
+    std::vector<glm::vec3> tmp_normals;
+
+    out_vert.clear();
+    out_ind.clear();
+
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::cout << "Error Loading Obj File : " << path << "!\n";
+        return false;
+    }
+
+    std::string line;
+    unsigned int vertexIdxCount = 0;
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string prefix;
+        iss >> prefix;
+
+        if (prefix == "v") {
+            glm::vec3 pos(0.0f);
+            iss >> pos.x >> pos.y >> pos.z;
+            tmp_positions.push_back(pos);
+        } else if (prefix == "vt") {
+            glm::vec2 tex(0.0f);
+            iss >> tex.x >> tex.y;
+            tmp_texcoords.push_back(tex);
+        } else if (prefix == "vn") {
+            glm::vec3 norm(0.0f, 1.0f, 0.0f);
+            iss >> norm.x >> norm.y >> norm.z;
+            tmp_normals.push_back(norm);
+        } else if (prefix == "f") {
+            std::vector<std::string> tokens;
+            std::string tok;
+            while (iss >> tok) tokens.push_back(tok);
+            if (tokens.size() < 3) continue;
+
+            for (size_t i = 1; i + 1 < tokens.size(); ++i) {
+                std::string tri[3] = { tokens[0], tokens[i], tokens[i + 1] };
+                Vertex triVerts[3];
+                bool hasNormal = true;
+
+                for (int k = 0; k < 3; ++k) {
+                    int vi, vti, vni;
+                    parseFaceToken(tri[k], vi, vti, vni);
+
+                    int pI = (vi > 0) ? vi - 1 : (vi < 0 ? static_cast<int>(tmp_positions.size()) + vi : -1);
+                    int tI = (vti > 0) ? vti - 1 : (vti < 0 ? static_cast<int>(tmp_texcoords.size()) + vti : -1);
+                    int nI = (vni > 0) ? vni - 1 : (vni < 0 ? static_cast<int>(tmp_normals.size()) + vni : -1);
+
+                    triVerts[k].Position  = (pI >= 0 && pI < (int)tmp_positions.size()) ? tmp_positions[pI] : glm::vec3(0.0f);
+                    triVerts[k].TexCoords = (tI >= 0 && tI < (int)tmp_texcoords.size()) ? tmp_texcoords[tI] : glm::vec2(0.0f);
+                    if (nI >= 0 && nI < (int)tmp_normals.size()) {
+                        triVerts[k].Normal = tmp_normals[nI];
+                    } else {
+                        hasNormal = false;
+                    }
+                }
+
+                if (!hasNormal) {
+                    glm::vec3 e1 = triVerts[1].Position - triVerts[0].Position;
+                    glm::vec3 e2 = triVerts[2].Position - triVerts[0].Position;
+                    glm::vec3 fn = glm::cross(e1, e2);
+                    fn = (glm::length(fn) > 1e-6f) ? glm::normalize(fn) : glm::vec3(0.0f, 1.0f, 0.0f);
+                    for (int k = 0; k < 3; ++k) triVerts[k].Normal = fn;
+                }
+
+                for (int k = 0; k < 3; ++k) {
+                    out_vert.push_back(triVerts[k]);
+                    out_ind.push_back(vertexIdxCount++);
+                }
+            }
+        }
+    }
+    file.close();
+
+    if (out_vert.empty()) return false;
+
+    if (normalizeToUnit) {
+        glm::vec3 minPt = out_vert[0].Position;
+        glm::vec3 maxPt = out_vert[0].Position;
+        for (const auto& v : out_vert) {
+            minPt = glm::min(minPt, v.Position);
+            maxPt = glm::max(maxPt, v.Position);
+        }
+        glm::vec3 sz = maxPt - minPt;
+        float maxExtent = std::max({ sz.x, sz.y, sz.z, 1e-5f });
+        glm::vec3 baseCenter((minPt.x + maxPt.x) * 0.5f, minPt.y, (minPt.z + maxPt.z) * 0.5f);
+        for (auto& v : out_vert) {
+            v.Position = (v.Position - baseCenter) / maxExtent;
+        }
+    }
+
+    std::cout << "Model berhasil dimuat, Total Vertices: " << out_vert.size() << "\n";
+    return true;
+}
+
+// SHADER DENGAN TEXTURE MAPPING (Belum pakai Phong Lighting)
 const char* vertexShaderSource = R"(
     #version 330 core
     layout (location = 0) in vec3 aPos;
     layout (location = 1) in vec2 aTexCoord;
     layout (location = 2) in vec3 aNormal;
 
-    out vec3 Normal;
     out vec2 TexCoord;
 
     uniform mat4 model;
@@ -112,7 +244,6 @@ const char* vertexShaderSource = R"(
     uniform mat4 projection;
 
     void main() {
-        Normal = mat3(transpose(inverse(model))) * aNormal;
         TexCoord = aTexCoord;
         gl_Position = projection * view * model * vec4(aPos, 1.0);
     }
@@ -122,15 +253,15 @@ const char* fragmentShaderSource = R"(
     #version 330 core
     out vec4 FragColor;
 
-    in vec3 Normal;
     in vec2 TexCoord;
 
+    uniform sampler2D texture1;
+    uniform bool useTexture;
     uniform vec3 objectColor;
 
     void main() {
-        vec3 norm = normalize(Normal);
-        float shade = 0.55 + 0.45 * max(dot(norm, normalize(vec3(0.4, 1.0, 0.3))), 0.0);
-        FragColor = vec4(objectColor * shade, 1.0);
+        vec3 baseColor = useTexture ? vec3(texture(texture1, TexCoord)) : objectColor;
+        FragColor = vec4(baseColor, 1.0);
     }
 )";
 
@@ -144,6 +275,34 @@ void checkCompile(unsigned int obj, bool isProgram, const char* name) {
         glGetShaderiv(obj, GL_COMPILE_STATUS, &ok);
         if (!ok) { glGetShaderInfoLog(obj, 1024, NULL, log); std::cout << "Compile error (" << name << "): " << log << "\n"; }
     }
+}
+
+unsigned int loadTexture(const char* path, GLint wrapMode, GLint minFilter, GLint magFilter) {
+    unsigned int texture;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
+
+    int width, height, nrChannels;
+    stbi_set_flip_vertically_on_load(true);
+    unsigned char* data = stbi_load(path, &width, &height, &nrChannels, 0);
+    if (data) {
+        GLenum format = (nrChannels == 4) ? GL_RGBA : (nrChannels == 1 ? GL_RED : GL_RGB);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        std::cout << "Tekstur dimuat: " << path << " (" << width << "x" << height << ")\n";
+    } else {
+        std::cout << "Gagal memuat tekstur: " << path << "\n";
+        unsigned char fallback[4] = { 180, 200, 220, 255 };
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, fallback);
+    }
+    stbi_image_free(data);
+    return texture;
 }
 
 Mesh createCubeMesh(float uvRepeat = 1.0f) {
@@ -212,13 +371,19 @@ Mesh createQuadMesh(float uvRepeatX = 1.0f, float uvRepeatY = 1.0f) {
     return Mesh(verts, inds);
 }
 
-void drawObject(unsigned int shaderProgram, const Mesh& mesh, const glm::mat4& model, const glm::vec3& color) {
+void drawObject(unsigned int shaderProgram, const Mesh& mesh, const glm::mat4& model,
+                bool useTex, unsigned int texID, const glm::vec3& color) {
     glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "model"), 1, GL_FALSE, glm::value_ptr(model));
+    glUniform1i(glGetUniformLocation(shaderProgram, "useTexture"), useTex ? 1 : 0);
     glUniform3fv(glGetUniformLocation(shaderProgram, "objectColor"), 1, glm::value_ptr(color));
+
+    if (useTex) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texID);
+    }
     mesh.Draw();
 }
 
-// INPUT MOUSE & KEYBOARD
 void updateCameraFront() {
     glm::vec3 front;
     front.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
@@ -288,7 +453,8 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
 }
 
 void processInput(GLFWwindow* window) {
-    float cameraSpeed = 4.2f * deltaTime;
+    const float fixedStep = 0.016f;
+    float cameraSpeed = 4.2f * fixedStep;
     glm::vec3 cameraRight = glm::normalize(glm::cross(cameraFront, cameraUp));
 
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) cameraPos += cameraSpeed * cameraFront;
@@ -296,8 +462,8 @@ void processInput(GLFWwindow* window) {
     if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) cameraPos -= cameraSpeed * cameraRight;
     if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) cameraPos += cameraSpeed * cameraRight;
 
-    if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS)  fov = std::min(75.0f, fov + 30.0f * deltaTime);
-    if (glfwGetKey(window, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS) fov = std::max(15.0f, fov - 30.0f * deltaTime);
+    if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS)  fov = std::min(75.0f, fov + 30.0f * fixedStep);
+    if (glfwGetKey(window, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS) fov = std::max(15.0f, fov - 30.0f * fixedStep);
 }
 
 int main() {
@@ -343,23 +509,32 @@ int main() {
     glDeleteShader(objVertexShader);
     glDeleteShader(objFragmentShader);
 
+    glUseProgram(objShaderProgram);
+    glUniform1i(glGetUniformLocation(objShaderProgram, "texture1"), 0);
+
     Mesh unitCube  = createCubeMesh(1.0f);
+    Mesh woodCube  = createCubeMesh(2.0f);
     Mesh oceanQuad = createQuadMesh(14.0f, 14.0f);
 
-    std::cout << "\n===== KONTROL TAHAP 1 =====\n";
-    std::cout << "  [W/A/S/D]    Navigasi Kamera\n";
-    std::cout << "  [Mouse]      Orientasi Kamera\n";
-    std::cout << "  [Scroll / []] Zoom (FOV)\n";
-    std::cout << "  [P]          Toggle Perspective / Orthographic\n";
-    std::cout << "  [T]          Lepas/Kunci Kursor Mouse\n";
-    std::cout << "  [R]          Reset Kamera\n";
-    std::cout << "  [ESC]        Keluar\n\n";
+    // ======= LOAD OBJ =======
+    std::vector<Vertex> verts;
+    std::vector<unsigned int> inds;
+
+    Mesh lighthouseMesh, boatMesh, signMesh;
+    bool hasLighthouse = loadObj(resolveAsset("obj/mercusuar.obj").c_str(), verts, inds);
+    if (hasLighthouse) lighthouseMesh = Mesh(verts, inds);
+
+    bool hasBoat = loadObj(resolveAsset("obj/kapal_nelayan.obj").c_str(), verts, inds);
+    if (hasBoat) boatMesh = Mesh(verts, inds);
+
+    // ======= LOAD TEKSTURES =======
+    unsigned int texOcean      = loadTexture(resolveAsset("textures/air_laut.png").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    unsigned int texPlank      = loadTexture(resolveAsset("texture_kayu.jpg").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    unsigned int texBoatWood   = loadTexture(resolveAsset("natural-wood.jpg").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    unsigned int texLighthouse = loadTexture(resolveAsset("textures/mercusuar_dinding.png").c_str(), GL_REPEAT, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    unsigned int texIdentity   = loadTexture(resolveAsset("identitas_kelompok.png").c_str(), GL_CLAMP_TO_EDGE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
 
     while (!glfwWindowShouldClose(window)) {
-        float currFrame = static_cast<float>(glfwGetTime());
-        deltaTime = currFrame - lastFrame;
-        lastFrame = currFrame;
-
         processInput(window);
 
         glClearColor(0.03f, 0.05f, 0.11f, 1.0f);
@@ -381,29 +556,62 @@ int main() {
 
         glm::mat4 model;
 
-        // AIR LAUT (warna dasar dulu sebelum tekstur)
+        // AIR LAUT (Tiling GL_REPEAT UV 0..14)
         model = glm::mat4(1.0f);
         model = glm::rotate(model, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
         model = glm::scale(model, glm::vec3(20.0f, 20.0f, 1.0f));
-        drawObject(objShaderProgram, oceanQuad, model, glm::vec3(0.10f, 0.28f, 0.48f));
+        drawObject(objShaderProgram, oceanQuad, model, true, texOcean, glm::vec3(1.0f));
 
         // PULAU MERCUSUAR
         model = glm::mat4(1.0f);
         model = glm::translate(model, glm::vec3(-1.5f, 0.10f, -1.5f));
         model = glm::scale(model, glm::vec3(3.2f, 0.25f, 3.0f));
-        drawObject(objShaderProgram, unitCube, model, glm::vec3(0.45f, 0.42f, 0.34f));
+        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.45f, 0.42f, 0.34f));
 
         model = glm::mat4(1.0f);
         model = glm::translate(model, glm::vec3(-1.5f, 0.28f, -1.5f));
         model = glm::scale(model, glm::vec3(2.2f, 0.18f, 2.2f));
-        drawObject(objShaderProgram, unitCube, model, glm::vec3(0.32f, 0.46f, 0.28f));
+        drawObject(objShaderProgram, unitCube, model, false, 0, glm::vec3(0.32f, 0.46f, 0.28f));
+
+        if (hasLighthouse) {
+            model = glm::mat4(1.0f);
+            model = glm::translate(model, glm::vec3(-1.5f, 0.37f, -1.5f));
+            model = glm::scale(model, glm::vec3(3.4f));
+            drawObject(objShaderProgram, lighthouseMesh, model, true, texLighthouse, glm::vec3(1.0f));
+        }
+
+        // KAPAL NELAYAN (Posisi statis sebelum animasi deltaTime)
+        if (hasBoat) {
+            float initAngle = 25.0f;
+            float orbitRad  = glm::radians(initAngle);
+            float orbitR    = 3.4f;
+            float boatX     = -0.5f + orbitR * cos(orbitRad);
+            float boatZ     = -0.2f + orbitR * sin(orbitRad);
+
+            model = glm::mat4(1.0f);
+            model = glm::translate(model, glm::vec3(boatX, -0.04f, boatZ));
+            model = glm::rotate(model, glm::radians(-initAngle), glm::vec3(0.0f, 1.0f, 0.0f));
+            model = glm::scale(model, glm::vec3(1.75f));
+            drawObject(objShaderProgram, boatMesh, model, true, texBoatWood, glm::vec3(1.0f));
+        }
 
         glfwSwapBuffers(window);
         glfwPollEvents();
     }
 
     unitCube.cleanup();
+    woodCube.cleanup();
     oceanQuad.cleanup();
+    lighthouseMesh.cleanup();
+    boatMesh.cleanup();
+    signMesh.cleanup();
+
+    glDeleteTextures(1, &texOcean);
+    glDeleteTextures(1, &texPlank);
+    glDeleteTextures(1, &texBoatWood);
+    glDeleteTextures(1, &texLighthouse);
+    glDeleteTextures(1, &texIdentity);
+
     glDeleteProgram(objShaderProgram);
 
     glfwTerminate();
